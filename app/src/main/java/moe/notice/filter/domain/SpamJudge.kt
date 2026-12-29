@@ -24,13 +24,21 @@ object SpamJudge {
         "verification code", "verify code", "security code", "passcode", "one-time password", "otp",
     )
 
-    data class Verdict(val score: Float, val block: Boolean, val protected: Boolean = false)
+    const val ENGINE_ONNX = "onnx"
+    const val ENGINE_LOCAL = "local"
+
+    data class Verdict(
+        val score: Float,
+        val block: Boolean,
+        val protected: Boolean = false,
+        val engine: String = ENGINE_LOCAL,
+    )
 
     fun judge(model: SpamModel, threshold: Float, text: String): Verdict? {
         if (SpamFeatures.normalize(text).length < MIN_LENGTH) return null
         val score = model.score(text)
-        if (isProtected(text)) return Verdict(score = score, block = false, protected = true)
-        return Verdict(score = score, block = score >= threshold)
+        if (isProtected(text)) return Verdict(score = score, block = false, protected = true, engine = ENGINE_LOCAL)
+        return Verdict(score = score, block = score >= threshold, engine = ENGINE_LOCAL)
     }
 
     fun isProtected(text: String): Boolean {

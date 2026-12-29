@@ -15,9 +15,12 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import moe.notice.filter.ModuleStatus
 import moe.notice.filter.R
 import moe.notice.filter.TestNotifier
+import moe.notice.filter.ai.SemanticDeltaStore
+import moe.notice.filter.ai.SpamScoreClient
 import moe.notice.filter.data.AppCatalog
 import moe.notice.filter.data.AppearanceRepository
 import moe.notice.filter.data.DebugLine
@@ -33,7 +36,10 @@ import moe.notice.filter.domain.Appearance
 import moe.notice.filter.domain.BlockRule
 import moe.notice.filter.domain.DarkMode
 import moe.notice.filter.domain.FilterConfig
+import moe.notice.filter.domain.NotificationInputFormatter
 import moe.notice.filter.domain.NotificationRecord
+import moe.notice.filter.domain.SemanticDelta
+import moe.notice.filter.domain.SemanticSpamTuner
 import moe.notice.filter.domain.SpamExplainer
 import moe.notice.filter.domain.SpamJudge
 import moe.notice.filter.domain.SpamModel
@@ -87,6 +93,11 @@ class NoticeViewModel(application: Application) : AndroidViewModel(application) 
     init {
         viewModelScope.launch(Dispatchers.IO) {
             _apps.value = catalog.load()
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            // 启动时后台预热 :ai 进程的 ONNX 模型，拿到当前模型指纹并检查是否需要用已有标注重新拟合
+            val currentFingerprint = SpamScoreClient.warmup(getApplication())
+            retuneSemanticIfNeeded(currentFingerprint)
         }
         viewModelScope.launch(Dispatchers.IO) {
             ModuleStatus.state.collect { status ->
@@ -154,20 +165,49 @@ class NoticeViewModel(application: Application) : AndroidViewModel(application) 
         if (labels.isNotEmpty() && spamLabels.tunedModelFingerprint != base.fingerprint) retune(labels)
     }
 
-    /** 根据全部标注重新拟合调优增量，并下发给 system_server。 */
-    /** 解释用的模型：内置模型叠加当前微调量；微调后刷新。 */
+    /** 缓存每条标注记录的语义向量，避免增删标注时反复跑 ONNX 提取。 */
+    private val embedCache = java.util.concurrent.ConcurrentHashMap<String, SpamScoreClient.EmbedResult>()
+
+    private fun retuneSemanticIfNeeded(currentFingerprint: Long) {
+        val labels = spamLabels.labels.value.values
+        if (labels.isEmpty()) return
+        val existing = SemanticDeltaStore.read(getApplication())
+        val fingerprintChanged = currentFingerprint != 0L &&
+            (existing == null || existing.modelFingerprint != currentFingerprint || spamLabels.tunedSemanticFingerprint != currentFingerprint)
+        if (existing == null || fingerprintChanged) {
+            retuneSemantic(labels)
+        }
+    }
+
+    /** 解释用的本地兜底模型：内置模型叠加当前微调量；微调后刷新。 */
     @Volatile private var explainModel: SpamModel? = null
 
-    /** 计算一条记录的骚扰分数依据；模型不可用时返回 null。 */
-    fun explain(record: NotificationRecord): SpamExplainer.Explanation? {
+    /** 计算一条记录的骚扰分数依据：优先使用 ONNX 语义分句归因，不足时回退到本地模型词片解释。 */
+    suspend fun explain(record: NotificationRecord): SpamExplainer.Explanation? = withContext(Dispatchers.IO) {
+        val meta = NotificationInputFormatter.metaFromDetails(record.details)
+        val semantic = SpamScoreClient.explain(
+            context = getApplication(),
+            title = record.title,
+            body = record.text,
+            packageName = record.packageName,
+            meta = meta,
+        )
+        if (semantic != null && (semantic.positives.isNotEmpty() || semantic.negatives.isNotEmpty())) {
+            return@withContext semantic
+        }
         val model = explainModel ?: run {
-            val base = SpamModel.bundled() ?: return null
+            val base = SpamModel.bundled() ?: return@withContext semantic
             (SpamDeltaWriter.read()?.let { base.withDelta(it) } ?: base).also { explainModel = it }
         }
-        return SpamExplainer.explain(model, SpamLabelRepository.trainingText(record))
+        val local = SpamExplainer.explain(model, SpamLabelRepository.trainingText(record))
+        if (semantic != null) local.copy(score = semantic.score) else local
     }
 
     private fun retune(labels: Collection<SpamLabel>) {
+        // 1) 更新 ONNX 语义模型的残差微调头（立即可用，不依赖 Xposed 远程文件）
+        retuneSemantic(labels)
+
+        // 2) 同步更新 system_server 内纯 Kotlin 兜底模型的稀疏修正量
         val base = SpamModel.bundled() ?: return
         val delta = SpamTuner.fit(base, labels.map { SpamTuner.Sample(it.text, it.spam) })
         explainModel = base.withDelta(delta)
@@ -181,20 +221,85 @@ class NoticeViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    /** 传入 null 表示清除标注。 */
-    fun setLabel(record: NotificationRecord, spam: Boolean?) {
-        if (spam == null) spamLabels.remove(record.id) else spamLabels.set(record, spam)
+    private fun retuneSemantic(labels: Collection<SpamLabel>) {
+        val app = getApplication<Application>()
+        if (labels.isEmpty()) {
+            embedCache.clear()
+            SemanticDeltaStore.clear(app)
+            spamLabels.tunedSemanticFingerprint = 0L
+            SpamScoreClient.reloadDelta(app)
+            return
+        }
+        val samples = ArrayList<SemanticSpamTuner.Sample>(labels.size)
+        var fingerprint = 0L
+        var dim = 0
+        for (label in labels) {
+            val emb = embedCache[label.recordId] ?: SpamScoreClient.embed(
+                context = app,
+                title = label.effectiveTitle(),
+                body = label.effectiveBody(),
+                packageName = label.packageName,
+                meta = label.meta(),
+            )?.also { embedCache[label.recordId] = it } ?: continue
+            if (fingerprint == 0L) {
+                fingerprint = emb.modelFingerprint
+                dim = emb.embedding.size
+            } else if (emb.modelFingerprint != fingerprint) {
+                // 模型升级后缓存失效，清空重算
+                embedCache.clear()
+                return retuneSemantic(labels)
+            }
+            samples += SemanticSpamTuner.Sample(
+                baseLogit = emb.baseLogit,
+                embedding = emb.embedding,
+                packageName = label.packageName,
+                spam = label.spam,
+            )
+        }
+        if (fingerprint == 0L || dim == 0) return
+        val delta: SemanticDelta = SemanticSpamTuner.fit(
+            modelFingerprint = fingerprint,
+            embeddingDim = dim,
+            samples = samples,
+        )
+        if (SemanticDeltaStore.write(app, delta)) {
+            spamLabels.tunedSemanticFingerprint = fingerprint
+            SpamScoreClient.reloadDelta(app)
+        }
     }
 
-    fun clearLabels() = spamLabels.clear()
+    /** 传入 null 表示清除标注。 */
+    fun setLabel(record: NotificationRecord, spam: Boolean?) {
+        if (spam == null) {
+            embedCache.remove(record.id)
+            spamLabels.remove(record.id)
+        } else {
+            spamLabels.set(record, spam)
+        }
+    }
 
-    /** 用当前模型（内置 + 微调）重新计算一条记录的骚扰分数，只返回结果、不写回记录。 */
-    fun rescore(record: NotificationRecord): SpamJudge.Verdict? {
+    fun clearLabels() {
+        embedCache.clear()
+        spamLabels.clear()
+    }
+
+    /** 用当前模型（优先 ONNX 语义模型 + 语义微调，不可用时回退本地模型）重新评分，只返回结果、不写回记录。 */
+    suspend fun rescore(record: NotificationRecord): SpamJudge.Verdict? = withContext(Dispatchers.IO) {
+        val meta = NotificationInputFormatter.metaFromDetails(record.details)
+        val remote = SpamScoreClient.score(
+            context = getApplication(),
+            title = record.title,
+            body = record.text,
+            packageName = record.packageName,
+            meta = meta,
+            threshold = config.value.spamThreshold,
+        )
+        if (remote.isSuccess) return@withContext remote.getOrNull()
         val model = explainModel ?: run {
-            val base = SpamModel.bundled() ?: return null
+            val base = SpamModel.bundled() ?: return@withContext null
             (SpamDeltaWriter.read()?.let { base.withDelta(it) } ?: base).also { explainModel = it }
         }
-        return SpamJudge.judge(model, config.value.spamThreshold, SpamLabelRepository.trainingText(record))
+        SpamJudge.judge(model, config.value.spamThreshold, SpamLabelRepository.trainingText(record))
     }
 
     fun setDarkMode(mode: DarkMode) = appearanceRepo.setDarkMode(mode)

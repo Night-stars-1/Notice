@@ -13,6 +13,7 @@ import moe.notice.filter.data.FilterConfigCodec
 import moe.notice.filter.data.NotificationDetailsCodec
 import moe.notice.filter.domain.BlockRule
 import moe.notice.filter.domain.NotificationDetails
+import moe.notice.filter.domain.NotificationInputFormatter
 import moe.notice.filter.domain.FilterConfig
 import moe.notice.filter.domain.RuleMatcher
 import moe.notice.filter.domain.SpamDelta
@@ -28,6 +29,7 @@ internal class KeywordFilter {
     @Volatile private var loadedDeltaVersion = -1L
     private var api: XposedInterface? = null
     private val sink = LogSink()
+    private val remoteScorer = RemoteSpamScorer()
     /**
      * 进度类通知（下载条等）每秒会更新很多次，每次都跑规则、AI 和跨进程上报会拖慢状态栏。
      * 这里按「包名 / id / tag」缓存上一次的判定结果：后续进度更新直接复用结论，
@@ -166,9 +168,16 @@ internal class KeywordFilter {
             decision.allow == null && !decision.skipAi
         if (aiAllowed) {
             // 规则已命中拦截时也打分，让每条记录都带分数。
+            // 优先调用独立 :ai 进程的 ONNX 中文语义模型（限时 350ms）；不可用或超时则无缝降级到内置纯 Kotlin 模型。
             verdict = try {
-                if (model == null) refreshModel()
-                model?.let { SpamJudge.judge(it, cfg.spamThreshold, extracted.combined) }
+                val meta = extractMeta(n, extracted)
+                when (val remote = remoteScorer.score(context, extracted.title, extracted.body, resolved, meta, cfg.spamThreshold)) {
+                    is RemoteSpamScorer.Outcome.Scored -> remote.verdict
+                    RemoteSpamScorer.Outcome.Unavailable -> {
+                        if (model == null) refreshModel()
+                        model?.let { SpamJudge.judge(it, cfg.spamThreshold, extracted.combined) }
+                    }
+                }
             } catch (t: Throwable) {
                 Xp.log("骚扰识别打分失败", t)
                 null
@@ -205,7 +214,11 @@ internal class KeywordFilter {
             if (shownRule != null || extracted.combined.isNotEmpty()) {
                 val details = runCatching { NotificationCapture.capture(n, args) }
                     .getOrDefault(NotificationDetails())
-                    .copy(spamScore = verdict?.score, spamProtected = verdict?.protected == true)
+                    .copy(
+                        spamScore = verdict?.score,
+                        spamEngine = verdict?.engine.orEmpty(),
+                        spamProtected = verdict?.protected == true,
+                    )
                 log(context, resolved, extracted, hit != null, shownRule, details)
             }
         } catch (t: Throwable) {
@@ -258,10 +271,20 @@ internal class KeywordFilter {
         val ai = if (skipAi) " ai=skipped" else ""
         val spam = when {
             verdict == null -> ""
-            verdict.protected -> " spam=%.3f(protected)".format(java.util.Locale.ROOT, verdict.score)
-            else -> " spam=%.3f".format(java.util.Locale.ROOT, verdict.score)
+            verdict.protected -> " spam=%.3f(protected) engine=%s".format(java.util.Locale.ROOT, verdict.score, verdict.engine)
+            else -> " spam=%.3f engine=%s".format(java.util.Locale.ROOT, verdict.score, verdict.engine)
         }
         return "judge enabled=${config.enabled} spamEnabled=${config.spamEnabled} rules={$rules} pkg=$pkg result=$result$spam$ai text=$snippet"
+    }
+
+    private fun extractMeta(n: Notification, extracted: NotificationText.Extracted): NotificationInputFormatter.Meta {
+        val template = n.extras?.getString(Notification.EXTRA_TEMPLATE).orEmpty().substringAfterLast('$')
+        return NotificationInputFormatter.Meta(
+            template = template,
+            category = n.category.orEmpty(),
+            channelId = n.channelId.orEmpty(),
+            hasMessages = extracted.hasMessages,
+        )
     }
 
     private fun clipText(text: String): String {

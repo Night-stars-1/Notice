@@ -91,8 +91,8 @@ fun LogsScreen(
     appLabel: (String) -> String,
     labels: Map<String, Boolean>,
     onLabel: (NotificationRecord, Boolean?) -> Unit,
-    explain: (NotificationRecord) -> SpamExplainer.Explanation?,
-    onRescore: (NotificationRecord) -> SpamJudge.Verdict?,
+    explain: suspend (NotificationRecord) -> SpamExplainer.Explanation?,
+    onRescore: suspend (NotificationRecord) -> SpamJudge.Verdict?,
     contentPadding: PaddingValues,
 ) {
     var selected by remember { mutableStateOf<NotificationRecord?>(null) }
@@ -213,12 +213,16 @@ fun LogsScreen(
 
     selected?.let { record ->
         ModalBottomSheet(onDismissRequest = { selected = null }) {
+            var explanation by remember(record.id) { mutableStateOf<SpamExplainer.Explanation?>(null) }
+            androidx.compose.runtime.LaunchedEffect(record.id) {
+                explanation = if (record.details.spamScore != null) explain(record) else null
+            }
             NotificationDetailSheet(
                 record = record,
                 appLabel = appLabel(record.packageName),
                 label = labels[record.id],
                 onLabel = { onLabel(record, it) },
-                explanation = if (record.details.spamScore != null) remember(record.id) { explain(record) } else null,
+                explanation = explanation,
                 onRescore = { onRescore(record) },
             )
         }
@@ -346,10 +350,11 @@ private fun NotificationDetailSheet(
     label: Boolean?,
     onLabel: (Boolean?) -> Unit,
     explanation: SpamExplainer.Explanation?,
-    onRescore: () -> SpamJudge.Verdict?,
+    onRescore: suspend () -> SpamJudge.Verdict?,
 ) {
     // 「重新评分」的结果只在本次详情页里展示，不改动记录里保存的分数
     var rescored by remember(record.id) { mutableStateOf<Pair<Boolean, SpamJudge.Verdict?>?>(null) }
+    val sheetScope = rememberCoroutineScope()
     val details = record.details
     // 解释是针对「标题\n正文」算的：把片段区间拆回标题 / 正文各自的下标。
     val titleLen = if (record.title.isNotBlank()) record.title.length else -1
@@ -427,7 +432,7 @@ private fun NotificationDetailSheet(
                     DetailRow(stringResource(R.string.log_detail_rule), record.ruleName.orEmpty())
                 }
                 details.spamScore?.let { score ->
-                    val shown = formatScore(score)
+                    val shown = formatScoreWithEngine(score, details.spamEngine)
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(modifier = Modifier.weight(1f)) {
                             DetailRow(
@@ -435,7 +440,7 @@ private fun NotificationDetailSheet(
                                 if (details.spamProtected) stringResource(R.string.log_spam_protected, shown) else shown,
                             )
                         }
-                        IconButton(onClick = { rescored = true to onRescore() }) {
+                        IconButton(onClick = { sheetScope.launch { rescored = true to onRescore() } }) {
                             Icon(
                                 Icons.Outlined.Refresh,
                                 contentDescription = stringResource(R.string.log_rescore),
@@ -449,8 +454,11 @@ private fun NotificationDetailSheet(
                         stringResource(R.string.log_detail_current_score),
                         when {
                             verdict == null -> stringResource(R.string.log_rescore_too_short)
-                            verdict.protected -> stringResource(R.string.log_spam_protected, formatScore(verdict.score))
-                            else -> formatScore(verdict.score)
+                            verdict.protected -> stringResource(
+                                R.string.log_spam_protected,
+                                formatScoreWithEngine(verdict.score, verdict.engine),
+                            )
+                            else -> formatScoreWithEngine(verdict.score, verdict.engine)
                         },
                     )
                 }
@@ -559,6 +567,16 @@ private fun formatTime(timestamp: Long): String {
 }
 
 private fun formatScore(score: Float): String = String.format(Locale.ROOT, "%.2f", score)
+
+@Composable
+private fun formatScoreWithEngine(score: Float, engine: String): String {
+    val base = formatScore(score)
+    return when (engine) {
+        SpamJudge.ENGINE_ONNX -> stringResource(R.string.log_spam_engine_onnx, base)
+        SpamJudge.ENGINE_LOCAL -> stringResource(R.string.log_spam_engine_local, base)
+        else -> base
+    }
+}
 
 /** 徽标文字：模型拦截显示 "AI"，否则显示已拦截/已放行。 */
 private fun NotificationRecord.badgeTextRes(): Int = when {

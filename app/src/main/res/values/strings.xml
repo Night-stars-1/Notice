@@ -168,6 +168,8 @@
     <string name="log_rescore_too_short">文本过短，不参与判定</string>
     <string name="log_detail_reasons">主要依据</string>
     <string name="log_spam_protected">%1$s（验证码保护，已放行）</string>
+    <string name="log_spam_engine_onnx">%1$s · 语义模型</string>
+    <string name="log_spam_engine_local">%1$s · 本地兜底</string>
     <string name="log_detail_time">时间</string>
     <string name="log_detail_updates">更新次数</string>
     <string name="log_updated_times">更新 %1$d 次</string>

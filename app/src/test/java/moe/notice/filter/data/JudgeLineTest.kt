@@ -58,6 +58,20 @@ class JudgeLineTest {
     }
 
     @Test
+    fun parsesScoreWithEngineTag() {
+        val line = JudgeLine.parse(
+            "judge enabled=true spamEnabled=true rules={(none)} pkg=com.taobao.taobao " +
+                "result=block:智能识别骚扰 spam=0.985 engine=onnx text=双11大促 低至1折",
+        )!!
+        assertTrue(line.blocked)
+        assertEquals("智能识别骚扰", line.ruleName)
+        assertEquals(0.985f, line.score!!, 1e-6f)
+        assertEquals("onnx", line.engine)
+        assertFalse(line.protected)
+        assertEquals("双11大促 低至1折", line.text)
+    }
+
+    @Test
     fun nonJudgeLinesReturnNull() {
         assertNull(JudgeLine.parse("config enabled=true"))
         assertNull(JudgeLine.parse("judge something else"))

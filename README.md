@@ -29,14 +29,14 @@
 
 **AI 骚扰识别**
 
-- 内置一个 256 KB 的文本分类模型，纯 Kotlin 推理，运行在 `system_server` 内，无网络请求。
+- **双层离线语义架构**：主模型为基于 ONNX Runtime（仅 `arm64-v8a`）的中文轻量 Transformer（`hfl/minirbt-h256` INT8，约 10 MB），运行在独立 `:ai` 进程中，结合通知正文与样式/分类/渠道等结构化元数据打分；`system_server` 限时调用并在冷启动或异常时自动无缝降级到内置 256 KB 纯 Kotlin 兜底模型，无网络请求。
 - 规则未命中时对通知打分，分数 ≥ 阈值即拦截；阈值 0.50–0.99 可调（默认 0.90）。
 - 含验证码 / verification code / OTP 等字样的通知**永远不会被模型拦截**。
 - 可以设置排除指定应用。
 
 **端侧微调**
 
-- 在记录详情里把通知标为「骚扰」或「正常」，App 会立即在本地重新拟合一个叠加在内置模型上的稀疏修正量，并推送给 `system_server` 。
+- 在记录详情里把通知标为「骚扰」或「正常」，App 会冻结 Transformer 主干，在本地 256 维语义向量与包名偏置上实时拟合残差分类头（语义相近的其他推送也会同步生效），同时同步更新 `system_server` 兜底模型的稀疏修正量。
 - 一键清除标注即可恢复内置模型。数据不出设备。
 
 **记录**
@@ -64,25 +64,28 @@
 
 ## AI 模型说明
 
-模型是一个字符 n-gram（1–3 gram）哈希特征上的 Logistic Regression：
+采用**双层离线架构**：
 
-- 特征：归一化（小写、去空白、去数字、去字母 `x`）后的 UTF-16 字符 n-gram，用 FNV-1a 哈希到 2^18 个桶，L2 归一化。Python 训练侧和 Kotlin 推理侧的实现逐位一致，由单元测试用 `parity.json` 校验。
-- 训练数据：约 8.8k 条带人工判定的**真实 App 通知**（导入的 CSV，个人数据，不在仓库中，样本权重 ×30）+ 公开中文短信语料中的 10 万条**正常**短信作为额外负样本（校准先验，避免把陌生文本一律往骚扰判）。
-- 真实通知留出集（20%）表现：阈值 0.80 时 precision ≈ 0.97 / recall ≈ 0.74；阈值 0.90 时 precision ≈ 0.98 / recall ≈ 0.67。
-- 权重 int8 量化，模型文件 `app/src/main/resources/model/spam_v1.bin`。
-
-已知局限：训练数据来自一台设备上安装的应用，其它类型应用的通知可能覆盖不足；4 个字以内的文本不参与判定。端侧微调可以针对自己的通知继续修正。
+1. **主模型（ONNX 语义模型，`app/src/main/assets/model/spam_semantic_int8.onnx`）**：
+   - 基座为 `hfl/minirbt-h256`（6 层、256 维隐藏层），动态 INT8 量化后约 10 MB，仅打包 `arm64-v8a`。
+   - 运行在独立 `:ai` 进程（[SpamScoreProvider.kt](app/src/main/java/moe/notice/filter/provider/SpamScoreProvider.kt)），带空闲自动卸载与 `onTrimMemory` 内存释放；`system_server` 通过非稳定 Binder 客户端限时调用（350 ms），绝不阻塞或影响系统稳定性。
+   - 同时输出基础打分与 L2 归一化 256 维语义向量，支撑端侧语义级实时微调与分句归因解释。
+   - 结合通知文本与结构化元数据（`BigPictureStyle` 大图、`MessagingStyle` 会话、`CATEGORY_PROMO` 分类、渠道名称特征），纯 Kotlin WordPiece 分词器与推理结果由 `semantic_parity.json` 单元测试逐项校验。
+2. **兜底模型（纯 Kotlin 线性模型，`app/src/main/resources/model/spam_v1.bin`）**：
+   - 字符 1–3 gram 哈希特征 + Logistic Regression（256 KB，带极值截断 int8 量化），在 `:ai` 进程冷启动或不可用时于 `system_server` 内即时兜底，与 `parity.json` 校验一致。
 
 重新训练：
 
 ```bash
 cd ml
-uv run train.py --extra data/你的通知判定.csv --sms-ham-only --limit 100000 --extra-weight 30 --C 10   # 内置模型的训练参数
-uv run train.py                                                             # 仅用公开短信语料（会自动下载）
+uv sync --group dev --group semantic
+uv run --group semantic train_semantic.py                                  # 训练并导出 ONNX 语义主模型
+uv run --group semantic train_semantic.py --extra data/你的通知判定.csv      # 结合个人真实通知微调
+uv run train.py --C 2.0 --weight-clip 6.0 --synth-weight 5.0               # 训练并导出纯 Kotlin 兜底模型
 uv run --group dev pytest -q
 ```
 
-训练脚本会重新生成模型文件和 `app/src/test/resources/model/parity.json`。详见 [ml/README.md](ml/README.md)。
+详见 [ml/README.md](ml/README.md)。
 
 ## 构建
 

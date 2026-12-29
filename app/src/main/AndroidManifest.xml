@@ -48,5 +48,12 @@
             android:authorities="moe.notice.filter.logs"
             android:exported="true"
             android:grantUriPermissions="false" />
+
+        <provider
+            android:name=".provider.SpamScoreProvider"
+            android:authorities="moe.notice.filter.ai"
+            android:exported="true"
+            android:grantUriPermissions="false"
+            android:process=":ai" />
     </application>
 </manifest>

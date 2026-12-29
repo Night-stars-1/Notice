@@ -15,6 +15,13 @@ android {
         // versionCode 由 tag 的 x.y.z 计算（x*10000 + y*100 + z），保证随版本单调递增；本地构建用下面的默认值。
         versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 1
         versionName = (project.findProperty("versionName") as String?)?.takeIf { it.isNotBlank() } ?: "1.0.0-dev"
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    androidResources {
+        noCompress += listOf("onnx")
     }
 
     // CI 通过环境变量提供正式签名（见 .github/workflows/release.yml）；本地或未配置时退回 debug 签名。
@@ -91,6 +98,8 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-tooling")
     compileOnly("io.github.libxposed:api:102.0.0")
     implementation("io.github.libxposed:service:102.0.0")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
+    testImplementation("com.microsoft.onnxruntime:onnxruntime:1.32.0")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20250517")
 }

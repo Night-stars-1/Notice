@@ -26,6 +26,7 @@ object NotificationDetailsCodec {
         put("textLines", JSONArray(details.textLines))
         put("messages", JSONArray(details.messages))
         details.spamScore?.let { put("spamScore", it.toDouble()) }
+        if (details.spamEngine.isNotBlank()) put("spamEngine", details.spamEngine)
         if (details.spamProtected) put("spamProtected", true)
     }.toString()
 
@@ -54,6 +55,7 @@ object NotificationDetailsCodec {
                 textLines = obj.optJSONArray("textLines").toStringList(),
                 messages = obj.optJSONArray("messages").toStringList(),
                 spamScore = obj.optDouble("spamScore", Double.NaN).takeUnless { it.isNaN() }?.toFloat(),
+                spamEngine = obj.optString("spamEngine"),
                 spamProtected = obj.optBoolean("spamProtected", false),
             )
         }.getOrDefault(NotificationDetails())

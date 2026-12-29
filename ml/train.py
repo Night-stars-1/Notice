@@ -20,6 +20,7 @@ from sklearn.preprocessing import normalize as l2_normalize
 
 from export import write_model, write_parity
 from features import BUCKETS, NGRAM_MAX, NGRAM_MIN, feature_buckets
+from synth_notifications import generate_synthetic_notifications
 
 ROOT = Path(__file__).resolve().parent
 DATA_URL = (
@@ -129,12 +130,15 @@ def vectorise(texts: list[str]) -> csr_matrix:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--C", type=float, default=1.0)
+    ap.add_argument("--C", type=float, default=2.0)
+    ap.add_argument("--weight-clip", type=float, default=6.0, help="int8 量化前权重截断上限，避免单桶极值压扁其余权重（0 表示不截断）")
     ap.add_argument("--limit", type=int, default=0, help="use only the first N rows (smoke test)")
+    ap.add_argument("--no-synth", action="store_true", help="不加入现代 App 通知合成语料")
+    ap.add_argument("--synth-weight", type=float, default=5.0, help="现代 App 通知合成语料的样本权重")
     ap.add_argument("--extra", action="append", default=[], help="真实通知 CSV（列：判定, 理由, 出现次数, App 名称, 通知标题, 通知信息, …），可重复")
-    ap.add_argument("--extra-weight", type=float, default=3.0, help="真实通知样本的权重")
+    ap.add_argument("--extra-weight", type=float, default=8.0, help="真实通知样本的权重")
     ap.add_argument("--no-extra-train", action="store_true", help="只用真实通知做评估，不参与训练（对照基线）")
-    ap.add_argument("--no-sms", action="store_true", help="不使用短信 / 英文语料，只用 --extra 的真实通知训练")
+    ap.add_argument("--no-sms", action="store_true", help="不使用短信 / 英文语料，只用 --extra / 合成通知训练")
     ap.add_argument("--sms-ham-only", action="store_true", help="短信 / 英文语料只保留正常样本（作为额外负样本，避免模型先验偏向骚扰）")
     args = ap.parse_args()
 
@@ -154,6 +158,21 @@ def main() -> None:
     if args.no_sms:
         x_tr, y_tr, w_tr = x_tr[:0], y_tr[:0], w_tr[:0]
 
+    from scipy.sparse import vstack
+
+    synth_te = None
+    if not args.no_synth:
+        synth_samples = generate_synthetic_notifications(seed=42, scale=1.0)
+        sy_texts = [s.text for s in synth_samples]
+        sy_y = np.asarray([s.label for s in synth_samples], dtype=np.int8)
+        sy_x = vectorise(sy_texts)
+        sy_x_tr, sy_x_te, sy_y_tr, sy_y_te = train_test_split(sy_x, sy_y, test_size=0.2, random_state=42, stratify=sy_y)
+        synth_te = (sy_x_te, sy_y_te)
+        x_tr = vstack([x_tr, sy_x_tr]).tocsr()
+        y_tr = np.concatenate([y_tr, sy_y_tr])
+        w_tr = np.concatenate([w_tr, np.full(sy_x_tr.shape[0], args.synth_weight, dtype=np.float32)])
+        print(f"synth rows={len(sy_texts)} spam={int(sy_y.sum())} ham={int((sy_y == 0).sum())}", file=sys.stderr)
+
     # 真实通知语料：单独切 20% 留出集衡量真实效果，其余按权重加入训练
     ex_te = None
     if args.extra:
@@ -168,7 +187,6 @@ def main() -> None:
         ex_x_tr, ex_x_te, ex_y_tr, ex_y_te = train_test_split(ex_x, ex_y, test_size=0.2, random_state=42, stratify=ex_y)
         ex_te = (ex_x_te, ex_y_te)
         if not args.no_extra_train:
-            from scipy.sparse import vstack
             x_tr = vstack([x_tr, ex_x_tr]).tocsr()
             y_tr = np.concatenate([y_tr, ex_y_tr])
             w_tr = np.concatenate([w_tr, np.full(ex_x_tr.shape[0], args.extra_weight, dtype=np.float32)])
@@ -186,13 +204,16 @@ def main() -> None:
 
     if len(set(y_te.tolist())) > 1:
         report("sms holdout", x_te, y_te)
+    if synth_te is not None:
+        report("modern app notifications holdout", *synth_te)
     if ex_te is not None:
         report("real notifications holdout", *ex_te)
     p = clf.predict_proba(x_te)[:, 1]
 
     w = clf.coef_.reshape(-1).astype(np.float32)
     b = float(clf.intercept_[0])
-    deq, scale = write_model(MODEL_OUT, w, b, BUCKETS, NGRAM_MIN, NGRAM_MAX)
+    clip = args.weight_clip if args.weight_clip > 0 else None
+    deq, scale = write_model(MODEL_OUT, w, b, BUCKETS, NGRAM_MIN, NGRAM_MAX, weight_clip=clip)
     write_parity(PARITY_OUT, PARITY_TEXTS, deq, b)
 
     # 报告测试集上的量化损失。

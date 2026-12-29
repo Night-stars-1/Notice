@@ -21,10 +21,11 @@ def sigmoid(z: float) -> float:
     return e / (1.0 + e)
 
 
-def quantise(weights: np.ndarray) -> tuple[np.ndarray, float]:
-    max_abs = float(np.max(np.abs(weights))) if weights.size else 0.0
+def quantise(weights: np.ndarray, clip: float | None = None) -> tuple[np.ndarray, float]:
+    w = np.clip(weights, -clip, clip) if clip is not None and clip > 0 else weights
+    max_abs = float(np.max(np.abs(w))) if w.size else 0.0
     scale = max_abs / 127.0 if max_abs > 0 else 1.0
-    q = np.clip(np.rint(weights / scale), -127, 127).astype(np.int8)
+    q = np.clip(np.rint(w / scale), -127, 127).astype(np.int8)
     return q, scale
 
 
@@ -35,10 +36,11 @@ def write_model(
     buckets: int,
     ngram_min: int,
     ngram_max: int,
+    weight_clip: float | None = None,
 ) -> tuple[np.ndarray, float]:
     weights = np.asarray(weights, dtype=np.float32).reshape(-1)
     assert weights.shape[0] == buckets
-    q, scale = quantise(weights)
+    q, scale = quantise(weights, clip=weight_clip)
     scale32 = np.float32(scale)
     header = struct.pack(">4siiiiff", MAGIC, VERSION, buckets, ngram_min, ngram_max, float(bias), float(scale32))
     Path(path).parent.mkdir(parents=True, exist_ok=True)
